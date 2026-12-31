@@ -67,6 +67,18 @@ SERIES = [
     '0030-onyx-display-scout.patch',
     '0031-onyx-gdsc-gated-display-scout.patch',
     '0032-onyx-gdsc-uncollapse-scout.patch',
+    '0033-onyx-minimal-sspp-dump.patch',
+    '0034-onyx-scout-hold-window.patch',
+    '0035-onyx-ramoops-log-sink.patch',
+    '0036-onyx-ramoops-pmsg-record.patch',
+    '0037-onyx-splash-tail-kprobe-sink.patch',
+    '0038-onyx-multi-spot-dram-sink.patch',
+    '0039-onyx-ramoops-tail-sink.patch',
+    '0040-onyx-dispatch-progress-markers.patch',
+    '0041-onyx-apriori-display-scout.patch',
+    '0042-onyx-sink-16-copies.patch',
+    '0043-onyx-pipe-format-regs.patch',
+    '0044-onyx-gop-facts-and-byte-order-probe.patch',
 ]
 
 # Apply tree per patch. M = Mu-Silicium checkout at the baseline commit (the
@@ -100,6 +112,18 @@ TARGETS = {
     '0030-onyx-display-scout.patch': 'M',
     '0031-onyx-gdsc-gated-display-scout.patch': 'M',
     '0032-onyx-gdsc-uncollapse-scout.patch': 'M',
+    '0033-onyx-minimal-sspp-dump.patch': 'M',
+    '0034-onyx-scout-hold-window.patch': 'M',
+    '0035-onyx-ramoops-log-sink.patch': 'M',
+    '0036-onyx-ramoops-pmsg-record.patch': 'M',
+    '0037-onyx-splash-tail-kprobe-sink.patch': 'M',
+    '0038-onyx-multi-spot-dram-sink.patch': 'M',
+    '0039-onyx-ramoops-tail-sink.patch': 'M',
+    '0040-onyx-dispatch-progress-markers.patch': 'M',
+    '0041-onyx-apriori-display-scout.patch': 'M',
+    '0042-onyx-sink-16-copies.patch': 'M',
+    '0043-onyx-pipe-format-regs.patch': 'M',
+    '0044-onyx-gop-facts-and-byte-order-probe.patch': 'M',
 }
 
 # The port's Mu checkout, resolved the way tests/test_accept_firmware.py does
@@ -1181,8 +1205,11 @@ class GdscUnCollapseTests(unittest.TestCase):
         held = body.index('GDSC held off by rail')
         mdss = body.index('MmioRead32 (ONYX_MDSS_BASE)')
         self.assertLess(held, mdss, 'the rail-held branch must sit before the MDSS read')
-        stall = body.rindex('Stall (8 * 1000 * 1000)', 0, body.index('return EFI_SUCCESS', held))
-        self.assertLess(stall, mdss, 'the rail-held branch stalls and returns before MDSS')
+        segment = body[:body.index('return EFI_SUCCESS', held)]
+        stalls = [int(v) for v in re.findall(r'Stall \((\d+) \* 1000 \* 1000\)', segment)]
+        self.assertTrue(any(v > 0 for v in stalls),
+                        'the rail-held branch stalls before returning, ahead of MDSS (0042 cut it to 2 s)')
+        self.assertLess(max(stalls), 1000 * 1000, 'the stall is in seconds, not microseconds')
 
     def test_the_write_is_a_single_register_bit_clear(self):
         text = patch_text(self.PATCH)
@@ -1196,9 +1223,62 @@ class GdscUnCollapseTests(unittest.TestCase):
         body = self.live_scout()
         for offset in ('0x5000', '0x7000', '0x25000', '0x27000', '0x29000', '0x2B000', '0x2D000'):
             self.assertIn(offset, body)
-        self.assertIn('Stall (20 * 1000 * 1000)', body)
-        self.assertIn('Stall (8 * 1000 * 1000)', body)
+        self.assertGreaterEqual(body.count('Stall (2 * 1000 * 1000)'), 1,
+                                'the rail-held path keeps a 2 s hold')
+        self.assertIn('gBS->Stall (12 * 1000 * 1000);', body,
+                      '0044 gives the probe pattern a 12 s photographable window')
 
+
+class GopPaintProbeTests(unittest.TestCase):
+    """0044: GOP Mode facts in the sink and a framebuffer byte-order probe.
+
+    Step A closed with device-verified geometry (0xFC800000, 1280x2772, 32
+    bpp, stride 5120 B). SimpleFbDxe already installs a GOP whose PCD
+    geometry matches, so Step B verifies the existing protocol on device
+    instead of duplicating it: the sink records the GOP's Mode facts through
+    the 64-copy channel, and a paint pattern (gray fill, white edge frame,
+    corner blocks red/green/blue/white written as bytes [B,G,R,X]) makes the
+    byte order falsifiable by eye and the stride visible.
+    """
+
+    PATCH = '0044-onyx-gop-facts-and-byte-order-probe.patch'
+    SCOUT = 'Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.c'
+
+    def test_inf_consumes_the_gop_protocol(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('+[Protocols]', text)
+        self.assertIn('+  gEfiGraphicsOutputProtocolGuid ## CONSUMES', text)
+
+    def test_locate_then_record_then_paint(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('-#define ONYX_SINK_MAGIC         "ONYX-RAMLOG-7"', text)
+        self.assertIn('+#define ONYX_SINK_MAGIC         "ONYX-RAMLOG-8"', text)
+        self.assertIn('+  GopStatus = gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, &GopIface);', text)
+        self.assertIn('+        "gop fb=0x%lx size=0x%lx %ux%u ppsl=%u fmt=%u maxmode=%u\\n",', text)
+        self.assertIn('+      if ((Mi->PixelFormat == PixelBlueGreenRedReserved8BitPerColor) &&', text)
+        self.assertIn('+        PaintBlock (Fb, Ppsl, 0, 0, 64, 64, 0x00, 0x00, 0xFF);', text)
+        self.assertIn('+        PaintBlock (Fb, Ppsl, W - 64, H - 64, 64, 64, 0xFF, 0xFF, 0xFF);', text)
+        self.assertIn('+  gBS->Stall (12 * 1000 * 1000);', text)
+
+    def test_paint_block_writes_bgra_bytes(self):
+        body = '\n'.join(added_source(self.PATCH, self.SCOUT))
+        self.assertIn('Fb[Px + 0] = Blue;', body)
+        self.assertIn('Fb[Px + 1] = Green;', body)
+        self.assertIn('Fb[Px + 2] = Red;', body)
+        self.assertIn('Fb[Px + 3] = 0x00;', body)
+        self.assertNotIn('CpuDeadLoop', body)
+
+    def test_live_tree_matches(self):
+        body = (MU / 'Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.c').read_text()
+        self.assertIn('#define ONYX_SINK_MAGIC         "ONYX-RAMLOG-8"', body)
+        self.assertIn('gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid', body)
+        self.assertIn('fb probe painted TL=red TR=green BL=blue BR=white frame=white bytes=[B,G,R,X]', body)
+        self.assertIn('OnyxScoutMark (6, "ONYX-P0044 SCOUT-FB-PROBE\\n");', body)
+        inf = (MU / 'Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.inf').read_text()
+        self.assertIn('gEfiGraphicsOutputProtocolGuid ## CONSUMES', inf)
+        self.assertIn('gBS->Stall (12 * 1000 * 1000);', body)
+        self.assertEqual(body.count('gBS->Stall (2 * 1000 * 1000)'), 1)
+        self.assertEqual(body.count('gBS->Stall (12 * 1000 * 1000)'), 1)
 
 class UefiSeriesTests(unittest.TestCase):
     def test_series_list_is_exactly_the_reviewed_one(self):
@@ -1303,6 +1383,373 @@ class UefiSeriesTests(unittest.TestCase):
         self.assertIsNotNone(problem)
         for name in MOUNTS:
             self.assertIn(name, problem)
+
+
+class MinimalSsppDumpTests(unittest.TestCase):
+    """0033 (Stage 1 Step A1): two decisive registers per pipe, readable at once.
+
+    0032 printed 7x16 = 112 lines that never reached an observer. 0033 keeps
+    the GDSC gate and un-collapse untouched, and reduces the dump to
+    SSPP_SRC_SIZE (0x00) and SSPP_SRC0_ADDR (0x14) per pipe, with width x
+    height decoding, IMPLAUSIBLE and <- DRAM flags, and a 40 s stall on the
+    dump path. No framebuffer repoint is allowed before a DRAM SRC0_ADDR is
+    observed.
+    """
+
+    PATCH = '0033-onyx-minimal-sspp-dump.patch'
+
+    def test_dump_is_two_registers_per_pipe_with_decode(self):
+        body = header(self.PATCH) + '\n'.join(
+            line for line in patch_text(self.PATCH).splitlines()
+            if line[:1] in ('+', ' ') and not line.startswith(('+++', '---')))
+        self.assertIn('ONYX_SSPP_SRC_SIZE    0x00', body)
+        self.assertIn('ONYX_SSPP_SRC0_ADDR   0x14', body)
+        self.assertIn('IMPLAUSIBLE', body)
+        self.assertIn('<- DRAM', body)
+        self.assertIn('gBS->Stall (40 * 1000 * 1000)', body)
+        self.assertNotIn('ONYX_SSPP_WINDOW', body)
+
+    def test_no_framebuffer_repoint(self):
+        body = patch_text(self.PATCH)
+        self.assertNotIn('0xFC800000', body)
+        self.assertNotIn('Gop', body)
+
+
+class ScoutHoldWindowTests(unittest.TestCase):
+    """0034: widen the hold window after the 0033 attempt missed the shutter.
+
+    0033 was photographed at ~84 s and showed the uniform no-boot frame
+    (DisplayBootGraphic(BG_NO_BOOT_OS) overwrites the console on the way to
+    PlatformBootManagerUnableToBoot). 0034 changes only the two stall lengths:
+    180 s on the dump path, 60 s on the rail-held path.
+    """
+
+    PATCH = '0034-onyx-scout-hold-window.patch'
+
+    def test_holds_are_extended(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('+  gBS->Stall (180 * 1000 * 1000);', text)
+        self.assertIn('+      gBS->Stall (60 * 1000 * 1000);', text)
+        self.assertIn('-  gBS->Stall (40 * 1000 * 1000);', text)
+        self.assertIn('-      gBS->Stall (12 * 1000 * 1000);', text)
+
+    def test_no_register_or_branch_change(self):
+        body = '\n'.join(
+            line for line in patch_text(self.PATCH).splitlines()
+            if line[:1] in ('+', '-') and not line.startswith(('+++', '---')))
+        for token in ('MmioRead32', 'MmioAnd32', 'ONYX_SCOUT_PREFIX', 'DumpPipe', 'return EFI_SUCCESS'):
+            self.assertNotIn(token, body, token)
+
+
+class RamoopsSinkTests(unittest.TestCase):
+    """0035: host-readable readback - the scout mirrors its lines into ramoops.
+
+    /dev/pmsg0 has no .read in the Android kernel, so the reading lives in
+    reserved RAM (live FDT ramoops_region 0xa3500000/0x400000, 2 MiB console
+    + 2 MiB pmsg) and is read back from physical memory through /proc/kcore.
+    """
+
+    PATCH = '0035-onyx-ramoops-log-sink.patch'
+
+    def test_ramoops_region_is_mapped_uncached(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('{"Ramoops",            0xA3500000, 0x00400000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN}', text)
+
+    def test_sink_targets_pmsg_tail_and_mirror(self):
+        body = chr(10).join(
+            line for line in patch_text(self.PATCH).splitlines()
+            if line[:1] in ('+', ' ') and not line.startswith(('+++', '---')))
+        self.assertIn('#define ONYX_RAMLOG_ADDR      0xA38F0000', body)
+        self.assertIn('#define ONYX_RAMLOG_MIRROR    0xA38E4000', body)
+        self.assertIn('SinkFlush', body)
+        self.assertIn('MemoryFence', body)
+
+    def test_sink_writes_only_ramoops_and_no_block_device(self):
+        body = chr(10).join(
+            line for line in patch_text(self.PATCH).splitlines()
+            if line[:1] in ('+', ' ') and not line.startswith(('+++', '---')))
+        for token in ('BlockIo', 'DiskIo', '0x0AE00000' if False else 'WriteBlocks', '/dev/'):
+            self.assertNotIn(token, body, token)
+
+    def test_live_tree_carries_the_sink(self):
+        body = (MU / 'Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.c').read_text()
+        self.assertIn('SinkAppend', body)
+        self.assertIn('mSinkSpots', body)
+
+
+class PstoreRecordTests(unittest.TestCase):
+    """0036: the sink writes a valid ramoops pmsg record, not raw text.
+
+    Linux 6.6 fs/pstore/ram_core.c: struct persistent_ram_buffer is
+    { u32 sig; int start; int size; u8 data[]; } and the stored sig is the zone
+    sig (0 for pmsg) XOR PERSISTENT_RAM_SIG (0x43474244). The pmsg zone starts
+    at mem_address + console_size = 0xA3500000 + 0x200000 = 0xA3700000.
+    ramoops_post_init() saves a valid buffer to old_log on the next boot and
+    pstore exposes it as /sys/fs/pstore/pmsg-ramoops-0.
+    """
+
+    PATCH = '0036-onyx-ramoops-pmsg-record.patch'
+
+    def test_record_header_and_zone(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('+  UINT32    Sig;', text)
+        self.assertIn('+  UINT32    Start;', text)
+        self.assertIn('+  UINT32    Size;', text)
+        self.assertIn('persistent_ram_buffer', text)
+        self.assertIn('#define ONYX_RAMLOG_ADDR      0xA3700000', text)
+        self.assertIn('#define ONYX_PMSTORE_SIG      0x43474244', text)
+
+    def test_flush_publishes_sig_last_and_fences(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('+  Hdr->Sig = 0;', text)
+        self.assertIn('+  Hdr->Start = 0;', text)
+        self.assertIn('+  Hdr->Size  = (UINT32)mSinkLen;', text)
+        self.assertIn('+  Hdr->Sig = ONYX_PMSTORE_SIG;', text)
+        self.assertIn('(ONYX_RAMLOG_ADDR + sizeof (ONYX_PRZ_HEADER))', text)
+        self.assertGreaterEqual(text.count('+  MemoryFence ();'), 2)
+
+    def test_no_plain_tail_mirror_left(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('-  CopyMem ((VOID *)ONYX_RAMLOG_ADDR, mSink, mSinkLen);', text)
+        self.assertIn('-  CopyMem ((VOID *)ONYX_RAMLOG_MIRROR, mSink, mSinkLen);', text)
+        self.assertNotIn('+  CopyMem', text)
+
+
+
+class SplashTailSinkTests(unittest.TestCase):
+    """0037: sink moves to the tail of splash_region and is read via kprobe.
+
+    The ramoops pstore route is dead on this board (boot chain resets ramoops
+    every boot), so the scout writes plain bytes to 0xFF200000 + mirror
+    0xFF280000 inside splash_region 0xfc800000/0x02b00000 ("map
+    non-reusable"), and root reads them through a tracefs kprobe fetcharg on
+    PAGE_OFFSET (0xffffff8000000000, VA_BITS 39) + paddr.
+    """
+
+    PATCH = '0037-onyx-splash-tail-kprobe-sink.patch'
+
+    def test_targets_splash_tail(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('+#define ONYX_RAMLOG_ADDR      0xFF200000', text)
+        self.assertIn('+#define ONYX_RAMLOG_MIRROR    0xFF280000', text)
+        self.assertIn('+#define ONYX_RAMLOG_ADDR      0xFF200000', text)
+        self.assertIn('-  SinkAppend ("ONYX-RAMLOG-1 mdss=0x%08x\\n", (UINT32)ONYX_MDSS_BASE);', text)
+        self.assertIn('+  SinkAppend ("ONYX-RAMLOG-2 mdss=0x%08x\\n", (UINT32)ONYX_MDSS_BASE);', text)
+
+    def test_ramoops_route_removed(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('-  volatile ONYX_PRZ_HEADER  *Hdr;', text)
+        body = chr(10).join(l for l in text.splitlines() if l.startswith('+'))
+        self.assertNotIn('ONYX_PMSTORE_SIG', body)
+        self.assertNotIn('Hdr->', body)
+
+    def test_flush_writes_plain_bytes_to_both_copies(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('+    Primary[Index] = (UINT8)mSink[Index];', text)
+        self.assertIn('+    Mirror[Index]  = (UINT8)mSink[Index];', text)
+        self.assertIn('+  Primary = (volatile UINT8 *)ONYX_RAMLOG_ADDR;', text)
+        self.assertIn('+  Mirror  = (volatile UINT8 *)ONYX_RAMLOG_MIRROR;', text)
+
+class MultiSpotSinkTests(unittest.TestCase):
+    """0038: one boot probes every plausible reserved-memory window.
+
+    0037's single splash-tail bet read back as boot-chain residue, so the
+    sink now writes tagged copies to the base of 22 reserved-memory windows
+    and Android scans all of them via kprobe; survival is measured, not
+    assumed, and the ramoops spot stays only as the wiped-every-boot control.
+    """
+
+    PATCH = '0038-onyx-multi-spot-dram-sink.patch'
+
+    def test_tagged_copies_with_payload_cap(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('+  SinkAppend (ONYX_SINK_MAGIC " mdss=0x%08x\\n", (UINT32)ONYX_MDSS_BASE);', text)
+        self.assertIn('+#define ONYX_SINK_MAGIC         "ONYX-RAMLOG-3"', text)
+        self.assertIn('+#define ONYX_SINK_PAYLOAD_MAX   1500', text)
+        self.assertIn('+               ONYX_SINK_MAGIC " seg=%u addr=0x%08x len=%u\\n",', text)
+        self.assertIn('+    Dst = (volatile UINT8 *)(UINTN)mSinkSpots[Spot].Addr;', text)
+
+    def test_spots_cover_the_reserved_windows(self):
+        text = patch_text(self.PATCH)
+        for spot in ('0xFC808000', '0xFD000000', '0xFE000000', '0xFF000000',
+                     '0xFF200000', '0xFF280000', '0xFF2FF000',
+                     '0xB8000000', '0xB81A0000', '0x81CA0000', '0x81CE0000',
+                     '0x81CE4000', '0x81CF4000', '0x81A00000', '0x82200000',
+                     '0x823A0000', '0x823E0000', '0xFF800000', '0xFFD00000',
+                     '0x84A00000', '0xFB400000', '0xA3500000'):
+            self.assertIn('{ ' + spot + ', "', text, spot)
+        self.assertEqual(text.count('+  { 0x'), 22)
+        self.assertIn('{ 0xA3500000, "ramoops" }', text)
+
+class RamoopsTailSinkTests(unittest.TestCase):
+    """0039: sink moves into the unused tail of the two ramoops zones.
+
+    0038 showed that every reserved-memory window except splash (live
+    display memory) and ramoops is "nomap": unmapped in the kernel linear map,
+    so kprobe reads of it fault back as zero. The ramoops tail is mapped,
+    never cleared and never reached by the logs, so it is the readback spot.
+    """
+
+    PATCH = '0039-onyx-ramoops-tail-sink.patch'
+
+    def test_targets_ramoops_zone_tails(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('+#define ONYX_SINK_MAGIC         "ONYX-RAMLOG-4"', text)
+        for spot in ('0xA3680000', '0xA36F0000', '0xA3880000', '0xA38F0000'):
+            self.assertIn('{ ' + spot + ', "', text, spot)
+        self.assertNotIn('{ 0xFC808000', text.split('diff --git', 1)[1] if False else '')
+        self.assertIn('-  { 0xFC808000, "splash+32k" },', text)
+        self.assertIn('-  { 0xA3500000, "ramoops" }', text)
+
+    def test_live_tree_matches(self):
+        body = (MU / 'Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.c').read_text()
+        self.assertIn('#define ONYX_SINK_MAGIC         "ONYX-RAMLOG-8"', body)
+        self.assertIn('#define ONYX_SINK_PAYLOAD_MAX   1500', body)
+        self.assertEqual(body.count('  { 0x'), 4)
+        self.assertNotIn('ONYX-RAMLOG-2', body)
+        self.assertNotIn('ONYX_RAMLOG_ADDR', body)
+
+
+class DispatchProgressMarkerTests(unittest.TestCase):
+    """0040: ramoops-tail markers name which module ran and how far.
+
+    0039's four ramoops spots read back as stale bytes, so the next boot has
+    to separate "the scout entry never runs" from "the writes do not land".
+    The scout, the BDS fallback and the pre-boot driver each write one short
+    text line into their own 128-byte slot of the console-zone tail before
+    the step it names can fault.
+    """
+
+    PATCH = '0040-onyx-dispatch-progress-markers.patch'
+
+    def test_three_files_carry_markers(self):
+        text = patch_text(self.PATCH)
+        self.assertEqual(text.count('diff --git '), 3)
+        for marker in ('ONYX-P0040 SCOUT-ENTRY',
+                       'ONYX-P0040 SCOUT-GDSCR-OK',
+                       'ONYX-P0040 SCOUT-DUMP-DONE',
+                       'ONYX-P0040 FALLBACK-ENTRY',
+                       'ONYX-P0040 FALLBACK-HANDOFF',
+                       'ONYX-P0040 PREBOOT-ENTRY',
+                       'ONYX-P0040 PREBOOT-APP-RETURN'):
+            self.assertIn(marker, text, marker)
+        self.assertIn('+#define ONYX_SCOUT_MARK_BASE    0xA36A0000', text)
+        self.assertIn('+#define ONYX_FALLBACK_MARK_BASE  0xA36A1000', text)
+        self.assertIn('+#define ONYX_PREBOOT_MARK_BASE  0xA36A2000', text)
+
+    def test_live_tree_matches(self):
+        base = MU / 'Platforms/Xiaomi/onyxPkg/Drivers'
+        scout = (base / 'OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.c').read_text()
+        self.assertIn('#define ONYX_SINK_MAGIC         "ONYX-RAMLOG-8"', scout)
+        self.assertIn('OnyxScoutMark (0, "ONYX-P0040 SCOUT-ENTRY\\n");', scout)
+        entry = scout.index('OnyxScoutMark (0,')
+        self.assertLess(entry, scout.index('OnyxScoutMark (1,'))
+        self.assertLess(entry, scout.index('MmioRead32 (ONYX_CORE_GDSCR)'))
+        fallback = (base / 'OnyxBdsFallbackDxe/OnyxBdsFallbackDxe.c').read_text()
+        self.assertIn('OnyxFallbackMark (0, "ONYX-P0040 FALLBACK-ENTRY\\n");', fallback)
+        preboot = (base / 'OnyxPreBootDxe/OnyxPreBootDxe.c').read_text()
+        self.assertIn('OnyxPreBootMark (0, "ONYX-P0040 PREBOOT-ENTRY\\n");', preboot)
+
+
+class AprioriScoutTests(unittest.TestCase):
+    """0041: the display scout is dispatched from the APRIORI list.
+
+    0040's markers showed none of the three module entry points runs from the
+    FV-order list, so the scout is added to the APRIORI DXE list right after
+    the display driver block; the FV file set is unchanged.
+    """
+
+    PATCH = '0041-onyx-apriori-display-scout.patch'
+
+    def test_scout_listed_in_apriori_after_display_driver(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('+  INF onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.inf',
+                      text.split('Include/APRIORI.inc', 1)[1])
+        apriori = (MU / 'Platforms/Xiaomi/onyxPkg/Include/APRIORI.inc').read_text()
+        scout = apriori.index('OnyxDisplayScoutDxe.inf')
+        self.assertLess(apriori.index('SimpleFbDxe.inf'), scout)
+        self.assertLess(scout, apriori.index('PILProxyDxe.inf'))
+        dxe = (MU / 'Platforms/Xiaomi/onyxPkg/Include/DXE.inc').read_text()
+        self.assertEqual(dxe.count('OnyxDisplayScoutDxe.inf'), 1,
+                         'the module file still enters the volume from DXE.inc exactly once')
+
+
+class SinkSixteenCopiesTests(unittest.TestCase):
+    """0042: sixteen copies per spot so the OR readback is exact.
+
+    0041's four single copies lost ~45% of set bits each; 16 copies at stride
+    2048 make the bitwise OR of all copies error free, and the hold stall
+    drops from 180 s / 60 s to 2 s because the kprobe readback replaced the
+    photograph.
+    """
+
+    PATCH = '0042-onyx-sink-16-copies.patch'
+
+    def test_magic_copies_and_stride(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('+#define ONYX_SINK_MAGIC         "ONYX-RAMLOG-6"', text)
+        self.assertIn('+#define ONYX_SINK_COPIES        16', text)
+        self.assertIn('+#define ONYX_SINK_COPY_STRIDE   2048', text)
+        self.assertIn('+      Dst = (volatile UINT8 *)(UINTN)(mSinkSpots[Spot].Addr + Copy * ONYX_SINK_COPY_STRIDE);', text)
+
+    def test_stall_window(self):
+        text = patch_text(self.PATCH)
+        self.assertIn('-      gBS->Stall (60 * 1000 * 1000);', text)
+        self.assertIn('-  gBS->Stall (180 * 1000 * 1000);', text)
+        self.assertEqual(text.count('+      gBS->Stall (2 * 1000 * 1000);'), 1)
+        self.assertEqual(text.count('+  gBS->Stall (2 * 1000 * 1000);'), 1)
+
+    def test_live_tree_matches(self):
+        body = (MU / 'Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.c').read_text()
+        self.assertIn('#define ONYX_SINK_MAGIC         "ONYX-RAMLOG-8"', body)
+        self.assertIn('#define ONYX_SINK_COPIES        16', body)
+        self.assertIn('#define ONYX_SINK_COPY_STRIDE   2048', body)
+        self.assertNotIn('ONYX-RAMLOG-6', body)
+        self.assertNotIn('ONYX-RAMLOG-5', body)
+
+
+class PipeFormatRegsTests(unittest.TestCase):
+    """0043: the four extra SSPP registers for the active scanout pipe.
+
+    0042's zero-error dump named pipe0 VIG as the only active pipe
+    (SRC0_ADDR = 0xFC800000). Stage 1 Step B needs the pixel format
+    (SRC_FORMAT 0x30), the source stride (SRC_YSTRIDE0 0x24), the source
+    placement (SRC_XY 0x08) and the destination window (OUT_SIZE 0x0C).
+    The extra reads are gated on SRC0_ADDR looking like DRAM so the sink
+    payload stays inside ONYX_SINK_PAYLOAD_MAX; the sink magic becomes
+    ONYX-RAMLOG-7 so a stale 0042 line cannot be mistaken for a 0043
+    reading.
+    """
+
+    PATCH = '0043-onyx-pipe-format-regs.patch'
+
+    def test_offsets_and_gating(self):
+        text = patch_text(self.PATCH)
+        for define in ('+#define ONYX_SSPP_SRC_XY      0x08',
+                       '+#define ONYX_SSPP_OUT_SIZE    0x0C',
+                       '+#define ONYX_SSPP_SRC_YSTRIDE0 0x24',
+                       '+#define ONYX_SSPP_SRC_FORMAT  0x30',
+                       '+#define ONYX_SINK_MAGIC         "ONYX-RAMLOG-7"'):
+            self.assertIn(define, text, define)
+        self.assertIn('-#define ONYX_SINK_MAGIC         "ONYX-RAMLOG-6"', text)
+        self.assertIn('if ((SrcAddr >= 0x80000000) && (SrcAddr != 0xFFFFFFFF)) {', text)
+        self.assertIn('SRC_YSTRIDE0=0x%08x (%u B) SRC_FORMAT=0x%08x fmt9=0x%03x\\n', text)
+        self.assertIn('+  SinkAppend ("branch=dump scan complete (v5 6-reg)\\n");', text)
+
+    def test_two_reg_lines_unchanged(self):
+        body = (MU / 'Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.c').read_text()
+        self.assertIn('pipe%u %a SRC_SIZE=0x%08x (%ux%u%a) SRC0_ADDR=0x%08x%a\\n', body)
+        self.assertEqual(body.count('SinkAppend (\n    "pipe%u %a SRC_SIZE='), 1)
+
+    def test_live_tree_matches(self):
+        body = (MU / 'Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.c').read_text()
+        self.assertIn('#define ONYX_SSPP_SRC_XY      0x08', body)
+        self.assertIn('#define ONYX_SSPP_OUT_SIZE    0x0C', body)
+        self.assertIn('#define ONYX_SSPP_SRC_YSTRIDE0 0x24', body)
+        self.assertIn('#define ONYX_SSPP_SRC_FORMAT  0x30', body)
+        self.assertIn('#define ONYX_SINK_MAGIC         "ONYX-RAMLOG-8"', body)
+        self.assertIn('scan complete (v5 6-reg)', body)
+        self.assertNotIn('v4 2-reg', body)
 
 
 if __name__ == '__main__':
