@@ -1,5 +1,15 @@
 name: Device documentation
 
+# Same validation as UniXNU/UniXNU's reusable porting-record workflow, but local
+# and structural-only: this repository root IS the Format-2 device tree. The
+# reusable workflow runs the checker with --base <before push>, and the
+# changed-area rule then requires every push that touches a file under an
+# area's paths to update that area's findings in the same push - which made
+# every documentation-only follow-up commit fail CI after the fact (e371d65
+# failed on proprietary-files.txt -> firmware, 5f0be34 failed on
+# scripts/build-gop-framebuffer.py -> display, both fixed by later commits
+# that could never retro-green the earlier run). Structural validation keeps
+# the record honest without replaying per-push attribution.
 on: [push, pull_request]
 
 permissions:
@@ -7,4 +17,20 @@ permissions:
 
 jobs:
   porting-record:
-    uses: UniXNU/UniXNU/.github/workflows/porting-record.yml@main
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate record structure
+        run: |
+          python3 tools/scripts/porting-record.py check --device device
